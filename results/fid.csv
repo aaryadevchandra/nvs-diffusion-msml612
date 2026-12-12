@@ -1,0 +1,8 @@
+prediction,fid
+"copy the source view",4.8909
+"ours (150k, w=1.0)",16.3758
+"blurred source (3x3)",49.2071
+"that car's mean view",407.0550
+"all-white image",411.3045
+"test-set mean image",415.4259
+"real vs real (floor, N=2500)",9.3422

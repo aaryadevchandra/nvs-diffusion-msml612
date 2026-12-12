@@ -1,0 +1,13 @@
+schedule,T,sampler,max_abs_error,mean_abs_error
+cosine,100,ddpm,0.000000,0.000000
+cosine,100,ddim eta=0 (50 steps),0.000000,0.000000
+cosine,100,ddim eta=1 (50 steps),0.000000,0.000000
+cosine,1000,ddpm,0.000000,0.000000
+cosine,1000,ddim eta=0 (50 steps),0.000000,0.000000
+cosine,1000,ddim eta=1 (50 steps),0.000000,0.000000
+linear,100,ddpm,0.000000,0.000000
+linear,100,ddim eta=0 (50 steps),0.000000,0.000000
+linear,100,ddim eta=1 (50 steps),0.000000,0.000000
+linear,1000,ddpm,0.000000,0.000000
+linear,1000,ddim eta=0 (50 steps),0.000000,0.000000
+linear,1000,ddim eta=1 (50 steps),0.000000,0.000000

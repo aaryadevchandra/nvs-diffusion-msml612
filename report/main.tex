@@ -1,0 +1,959 @@
+﻿\documentclass[sigconf]{acmart}
+
+\usepackage{tikz}
+\usepackage{float}
+\usepackage{placeins}
+\usetikzlibrary{positioning, arrows.meta, calc}
+
+\graphicspath{{figures/}}
+
+\setcopyright{none}
+\settopmatter{printacmref=false, printfolios=true}
+\acmConference[DATA 612]{DATA 612 Final Project}{December 2026}{College Park, MD, USA}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+
+\begin{document}
+
+\title{Novel View Synthesis with a Pose-Conditioned Diffusion Model}
+
+\author{Aaryadev Chandra}
+\email{aaryadev@umd.edu}
+\affiliation{\institution{University of Maryland}\city{College Park}\state{Maryland}\country{USA}}
+
+\author{Renae Ricketts}
+\email{rricket@umd.edu}
+\affiliation{\institution{University of Maryland}\city{College Park}\state{Maryland}\country{USA}}
+
+\author{Ilhami Ulugturkkan}
+\email{ilhami@umd.edu}
+\affiliation{\institution{University of Maryland}\city{College Park}\state{Maryland}\country{USA}}
+
+\begin{abstract}
+We implement, from scratch, a pose-conditioned denoising diffusion model for
+single-image novel view synthesis of cars from ShapeNet-SRN at $64 \times 64$.
+None of the model components are pretrained, except for those used within
+LPIPS and FID. Our model uses no geometric information: the source view is
+simply appended to a noisy target view along the channel dimension, and two
+unit direction vectors encode the camera motion, which avoids the pole
+discontinuity in azimuth. Neither 3D data nor a projection function is used
+anywhere in our system. With 39.9M parameters, trained for 150{,}000 steps on
+a single 16~GB consumer GPU, and limiting the angular distance between
+training source and target views to $45^\circ$, our model achieves 17.65~dB
+PSNR, 0.776 SSIM and 0.131 LPIPS on held-out cars, outperforming the best
+trivial baseline for each metric by 2.03~dB, 0.071 and 41\% respectively.
+This is nominally above the 17.21~dB reported for the channel-concatenation
+variant of 3DiM, the most similar published approach to ours, but the gap is
+smaller than our own standard error and the test protocol favors us in both
+image size and range of camera positions, so we claim no more than parity. We also show that FID cannot score this task on its own: an
+unmodified copy of the source view, which is the wrong camera angle every
+time, scores better than our model and better than a real-versus-real floor.
+Finally, we observe that over the course of training the guidance scale that
+maximizes PSNR decreases from 3.0 at 6{,}000 steps to 1.0 at 150{,}000 steps,
+so a guidance scale optimized on an early model checkpoint will be too large
+for a well-trained model.
+\end{abstract}
+
+\ccsdesc[500]{Computing methodologies~Computer vision}
+\keywords{novel view synthesis, diffusion models, classifier-free guidance, ShapeNet-SRN}
+
+\maketitle
+
+\section{Introduction and Problem Statement}
+
+Novel view synthesis (NVS) is a job where the model receives an object, its camera's position, and a new camera position and generates an image of the given object from the new camera position. Unlike image filters, the model supplies new surfaces of the object, because a new camera position reveals surfaces that the source image never showed. It is important to note that there is no single answer for a new view. Therefore, a network trained with squared error returns the average of every possible ground truth, which is a blurred image. This is why we use a diffusion model, which samples one plausible view instead of averaging.
+
+Two methods address this NVS problem. One is the geometry-aware method, such as SRN~\cite{srn} and pixelNeRF~\cite{pixelnerf}, which build a 3D representation from the source image and render the new view from it. They are consistent across views by construction, as all the views share a single 3D object. However, their renderer is deterministic, which results in an average of answers under ambiguity. For example, if the model is unsure about one pixel's color between red and white, the result becomes pink. Other methods are geometry-free, such as 3DiM~\cite{3dim} and Zero-1-to-3~\cite{zero123}, which skip the 3D representation. These studies condition an image diffusion model on the source image and the camera pose. Then, they train the model to learn what a camera move does to pixels. This method is significantly more expensive compared to geometry-aware methods. 3DiM has hundreds of millions of parameters, and its learning-rate warm-up alone uses 10M training examples.
+
+Our study uses a geometry-free method and focuses on how much of its behavior survives at a much smaller scale. We train a 39.9M-parameter diffusion model from scratch, in pixel space at $64 \times 64$, on ShapeNet-SRN cars~\cite{srn}, using one 16~GB consumer GPU for 150,000 steps. No pretrained component is used in the model; the only pretrained networks we load are the AlexNet~\cite{alexnet} inside the LPIPS metric~\cite{lpips} and the Inception-v3 network~\cite{inception} inside the FID metric~\cite{fid}, both used only for evaluation.
+
+Our contributions are:
+\begin{itemize}
+  \item A conditional diffusion model written from scratch: noise schedules,
+  DDPM and DDIM samplers, classifier-free guidance, EMA, and a U-Net with
+  residual blocks, self-attention and pose conditioning.
+  \item A pose representation based on two unit camera-direction vectors,
+  which avoids the discontinuity of azimuth near the poles.
+  \item Training pairs capped at $45^\circ$ of angular separation. Uniform
+  sampling on a sphere makes almost every pair a hard one; the cap keeps the
+  problem learnable on one GPU.
+  \item An observation about classifier-free guidance: in our runs the best
+  guidance scale fell as training went on, from about 3.0 early in training to
+  1.0 by the later checkpoints, so a value tuned on an early checkpoint is too
+  high.
+  \item An evaluation with PSNR, SSIM, LPIPS and FID against trivial
+  baselines (a blank image, a copy of the source, a blurred source, and two
+  mean images), on held-out test pairs, reporting the standard error of the
+  mean.
+  \item A data pipeline that packs every split (537{,}500 training images,
+  plus the validation and test sets) into a few arrays, with tests that check
+  the packed data against the original files.
+\end{itemize}
+
+Our model beats every trivial baseline on PSNR, SSIM and LPIPS. Its PSNR is close to that of 3DiM's channel-concatenation variant, although the protocols differ, as we explain in the evaluation. The rest of the paper covers related work, the data, the architecture, the implementation, the evaluation setup, the results, and limitations.
+
+\section{Related Work}
+
+\paragraph{Geometry-aware view synthesis.}
+SRN~\cite{srn} stores a scene inside a neural network that, for any point in 3D space, returns numbers describing what is there. Then, SRN renders it with a learned renderer; it also introduced the cars and chairs renderings we use. pixelNeRF~\cite{pixelnerf} is trained once on many objects; given a single photo of an object, it predicts a 3D scene directly, without any extra training for that object. VisionNeRF~\cite{visionnerf} adds a vision transformer to the encoder and combines its global features with the local ones extracted by a CNN. These methods are consistent across views because every view is rendered from one 3D representation. They are also deterministic: when the hidden side of an object is ambiguous they output a single answer, which in practice is an average and looks blurry.
+
+\paragraph{Geometry-free diffusion.} 3DiM~\cite{3dim} trains a pose-conditional image-to-image diffusion model from scratch, with no 3D representation, on the same SRN dataset. It proposes stochastic conditioning, which uses a different previously generated view as the conditioning frame at each denoising step so that a sequence of generated views stays consistent, and the X-UNet, which lets each location in the new view look at any location in the source view (cross-attention), instead of only the pixel at the same position (channel concatenation). Its ablation on cars shows a large gain from that change (17.21 to 21.01~dB PSNR). Zero-1-to-3~\cite{zero123} instead fine-tunes a pretrained text-to-image diffusion model on renderings of 3D objects, conditioned on a source image and the relative camera transform, and generalizes to new objects without further training. Both approaches rely on large models or large pretrained priors.
+
+\paragraph{Diffusion models and guidance.}
+DDPM~\cite{ddpm} trains a network to predict the noise added to an image at a random noise level and generates images by reversing that process. Improved DDPM~\cite{iddpm} introduced the cosine noise schedule we use for this study. DDIM~\cite{ddim} makes sampling deterministic and allows far fewer steps. Classifier-free guidance~\cite{cfg} trains a single network both with and without the condition. At sampling time it makes both predictions at each step and moves the result away from the unconditional one by a factor $w$, so a larger $w$ follows the condition more strongly. Papers typically try several values of $w$ on a finished model and report the best one as a setting of the method. We instead test many $w$ values across training checkpoints and check which value gives the best result.
+
+\paragraph{Evaluating generated views.}
+Generated views are usually scored with PSNR, SSIM~\cite{ssim} and LPIPS~\cite{lpips}. Each metric has its downsides. For example, PSNR rewards blurry averages, so 3DiM also reports FID~\cite{fid}, which compares the distribution of samples with real images, which means it measures realism instead of correctness. Consistency across views is harder to measure: TSED~\cite{tsed} checks epipolar agreement between generated frames, and 3DiM fits a neural field to its generated views and scores how well it explains them. We report PSNR, SSIM, LPIPS, and FID against trivial baselines.
+
+\paragraph{Our position.}
+We work in the geometry-free family, with the same channel-concatenation conditioning as 3DiM's Concat-UNet baseline. We differ in scale and setting: about 10 times fewer parameters, a single source view, no pretrained weights in the model, $64 \times 64$ images, and one consumer GPU. Within this family, our contributions are practical and empirical. We represent pose by two unit direction vectors, which avoids the discontinuity of azimuth at the poles; we cap the angular separation of training pairs at $45^\circ$, which makes the problem learnable at this scale; and we observe that the best guidance scale depends on the training budget, which suggests it should be tuned per checkpoint rather than once on a finished model. Guidance has been studied along other axes in this setting: HarmonyView~\cite{harmonyview} and Consistent123~\cite{consistent123} both examine the trade-off between guidance strength and multi-view consistency. We are not aware of work that varies it across training checkpoints, but our sweep was run on the test split (Section~\ref{sec:final}), so we present this as an observation rather than a result.
+
+\section{Data}
+
+\subsection{Data Source}
+
+As we had limited computation power, time, and storage we decided to use the ShapeNet-SRN dataset~\cite{srn}, renderings of ShapeNet~\cite{shapenet} models, and worked only with the cars category. We obtained the data from the sources in the pixelNeRF GitHub repository~\cite{pixelnerfgithub}. The training split contains 2,151 cars, of which one is excluded, leaving 2,150 rendered at $128 \times 128$, which we down-sample to $64 \times 64$ with area averaging (a $2 \times 2$ box average). The validation and test splits contain 352 and 704 cars that never appear in training, with 251 views each. We chose this dataset because our resources are limited and it is the standard benchmark for previous works such as 3DiM~\cite{3dim} and pixelNeRF~\cite{pixelnerf}.
+
+\paragraph{Train / validation / test split.}
+We follow the object-level splits of the SRN release (Table~\ref{tab:splits}). All three splits are stored at $128 \times 128$ and go through the same packing script (Section~\ref{sec:packing}): each image is composited onto a white background, reduced to $64 \times 64$ with a $2 \times 2$ box average, and stored as 8-bit integers, so the preprocessing cannot differ between splits.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{lccc}
+\toprule
+Split & Cars & Views per car & Images \\
+\midrule
+Train & 2{,}150 & 250 & 537{,}500 \\
+Validation & 352 & 251 & 88{,}352 \\
+Test & 704 & 251 & 176{,}704 \\
+\bottomrule
+\end{tabular}
+\caption{ShapeNet-SRN cars splits used in this work (one car excluded from
+the training split).}
+\label{tab:splits}
+\end{table}
+
+\subsection{Data Pipeline}
+\label{sec:packing}
+
+We built the data loader only for the car class of the ShapeNet SRN cars and chairs dataset~\cite{srn}. Each training example is a pair of distinct, randomly drawn views of the same car, returned as source image, target image, pose vector, and car ID. During training, the target view is restricted to lie within $45^\circ$ of the source view. Each camera is described by its unit direction vector (we explain this in Section~\ref{sec:pose}), so the pose vector has six values, which are the source direction followed by the target direction. Images are composited onto a white background, reduced from $128 \times 128$ to $64 \times 64$ by $2 \times 2$ box averaging, and scaled to $[-1, 1]$. After checking the data, we excluded one car whose image files were incomplete. As a result, our dataset contains 2,150 cars with 250 views each, or 62,250 ordered pairs per car before the angle cap is applied.
+
+Our system contains a packing process to avoid reading about 537,000 small files during training. This process converts each split once into two arrays and a manifest, which took 86 seconds for our largest set. The process stops on any inconsistency and writes its output atomically. A second loader reads these arrays through memory mapping, and in our measurements on a 256-car subset it was about $3\times$ faster per batch than the original file-based loader. Besides its loading speed improvement, this process makes it easy to load the data into a cluster, as we upload a small number of large files instead of a large number of small files.
+
+We tested the pipeline without relying on the code under test. The tests use a synthetic dataset and compare the packed arrays against the original loader. The largest pixel difference was 0.00392 (half an 8-bit step, caused only by rounding), and the directions were identical. The code, tests and documentation are available at \href{https://github.com/aaryadevchandra/nvs-diffusion-msml612}{this repository}~\cite{dlproject}.
+
+\subsection{Camera Pose Representation}
+\label{sec:pose}
+Near the poles the azimuth was unreliable, as even a small camera movement can change it by tens of degrees (the pole problem). Therefore, we trained the model with the unit direction vectors of the source and target cameras instead, as they were smooth everywhere. This method lost no information, because the camera radius was constant and every camera looked at the origin in the SRN cars dataset. One trade-off is that the pose input has six values, instead of the two (the change in azimuth and in elevation) that an angle-based encoding would need.
+
+
+\section{Architecture and Significance}
+
+We train a denoising diffusion model from scratch to predict a novel view of
+an object given one source image and the source and target camera poses. The model learns
+\[
+p_\theta\!\left(\mathbf{x}^{\mathrm{tgt}} \mid \mathbf{x}^{\mathrm{src}},\, \boldsymbol{\pi}\right).
+\]
+We have no pretrained components available, so the model operates on pixels
+rather than in a learned latent space. We work at $64 \times 64$ resolution to
+keep the training feasible on one consumer GPU.
+
+The source image is concatenated to the noisy target along the channel
+dimension, so the network sees
+\[
+\left[\, \mathbf{x}^{\mathrm{tgt}}_{t} \;;\; \mathbf{x}^{\mathrm{src}} \,\right]
+\in \mathbb{R}^{6 \times 64 \times 64}
+\]
+at every denoising step. We do not use a separate semantic conditioning
+pathway. Our training set is a single object category, and the pretrained
+image encoder such a pathway would need is not available to us.
+
+The ShapeNet-SRN cameras sit on a sphere of fixed radius and always look at the
+object's center, so a camera pose is fully described by its unit direction
+vector. We condition on the source and target directions together,
+\[
+\boldsymbol{\pi} = \left[\, \mathbf{u}^{\mathrm{src}} ;\, \mathbf{u}^{\mathrm{tgt}} \,\right] \in \mathbb{R}^{6}.
+\]
+We use directions rather than azimuth and elevation differences because the
+cameras cover the whole sphere, and near the poles the azimuth is ill-defined.
+
+The pose vector is lifted to higher frequencies before it enters the network.
+A raw six-vector passed through an MLP gives the network a very low-frequency
+view of camera motion, and two nearby poses produce nearly identical
+embeddings. We therefore apply random Fourier features $\gamma(\cdot)$, the
+same device NeRF uses on spatial coordinates: each component of
+$\boldsymbol{\pi}$ is multiplied by the eight frequencies
+$2^{k}\pi$ for $k = 0,\dots,7$, and the sines and cosines are concatenated
+with the raw vector, giving $6 \times (2 \cdot 8 + 1) = 102$ values. A
+two-layer MLP maps those to the conditioning width
+$d = 4 \cdot 128 = 512$. The timestep is embedded separately, by a sinusoidal
+positional encoding followed by its own two-layer MLP to the same width, and
+the two are summed:
+\[
+\mathbf{e} = \mathbf{e}_t + \mathrm{MLP}\!\left(\gamma(\boldsymbol{\pi})\right)
+\in \mathbb{R}^{512}.
+\]
+This single vector modulates every residual block in the network. We condition
+this way, rather than by appending the pose to the input channels, because a
+camera pose is a global property of the image and not a quantity that lives at
+a particular pixel.
+
+For each training example we draw two views of the same object, pick one as source and one as target, look up their camera directions, sample a timestep
+$t \sim \mathcal{U}\{1, \dots, T\}$, and noise the target under a cosine
+schedule~\cite{iddpm} with $T = 1000$:
+\[
+\mathbf{x}_t = \sqrt{\bar{\alpha}_t}\, \mathbf{x}^{\mathrm{tgt}}_0 + \sqrt{1 - \bar{\alpha}_t}\, \boldsymbol{\epsilon},
+\qquad \boldsymbol{\epsilon} \sim \mathcal{N}(\mathbf{0}, \mathbf{I}).
+\]
+The network predicts the added noise and we train on $L_2$ loss:
+\[
+\mathcal{L} = \mathbb{E}_{\mathbf{x}_0,\, \mathbf{x}^{\mathrm{src}},\, \boldsymbol{\pi},\, \boldsymbol{\epsilon},\, t}
+\left[\, \left\lVert \boldsymbol{\epsilon} - \boldsymbol{\epsilon}_\theta\!\left(\mathbf{x}_t,\, t,\, \mathbf{x}^{\mathrm{src}},\, \boldsymbol{\pi}\right) \right\rVert_2^2 \,\right].
+\]
+Each object has $250$ views, giving $250 \times 249 = 62{,}250$ ordered pairs, so the pair count is much larger than the object count. We split by object, following the standard
+ShapeNet-SRN split.
+
+We drop the conditioning $10\%$ of the time during training, replacing the
+source image with zeros and the pose with a learned null embedding, so that the
+model learns an unconditional score as well. This allows us to use
+classifier-free guidance~\cite{cfg} at sampling time,
+\[
+\tilde{\boldsymbol{\epsilon}}_\theta = \boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t, \varnothing)
++ s \left[\, \boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t, \mathbf{x}^{\mathrm{src}}, \boldsymbol{\pi}) - \boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t, \varnothing) \,\right],
+\]
+where the guidance scale $s$ trades sample diversity against fidelity to the
+conditioning.
+
+At inference we start from Gaussian noise
+$\mathbf{x}_T \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$ and denoise conditioned on the source image and the two camera directions. A full orbit means running the sampler
+once per viewpoint. Each view is sampled independently, so nothing forces them
+to agree; a region hidden in the source can come out differently at different
+angles.
+
+\subsection{Model Architecture}
+\label{sec:unet}
+
+The denoising network is a U-Net with $39{,}944{,}963$ trainable parameters
+($39.9$M), trained from random initialization; no component is frozen and none
+is pretrained. It follows the DDPM design~\cite{ddpm} at reduced width: four
+resolution levels ($64 \to 32 \to 16 \to 8$), a base channel width of $128$
+and channel multipliers $(1, 2, 2, 2)$. Table~\ref{tab:unet} lists the levels
+and Figure~\ref{fig:unet} shows the topology.
+
+The input convolution accepts the six channels of
+$[\mathbf{x}^{\mathrm{tgt}}_{t} ; \mathbf{x}^{\mathrm{src}}]$ and produces
+$128$ feature maps; the output convolution produces the three channels of the
+predicted noise $\hat{\boldsymbol{\epsilon}}$.
+
+\paragraph{Encoder, bottleneck and decoder.}
+Each encoder level applies two residual blocks and then halves the resolution
+with a stride-2 convolution, except at the last level. The bottleneck at
+$8 \times 8$ is a residual block, a self-attention block and a second residual
+block. Each decoder level applies three residual blocks, one more than the
+encoder, and each of them concatenates one stored encoder tensor to its input
+before its convolutions; resolution is doubled by nearest-neighbor
+upsampling followed by a convolution. Twelve skip tensors are stored on the
+way down and consumed on the way up, so every encoder block has a
+corresponding decoder block. The skips are what let the decoder recover
+high-frequency detail that survives only at full resolution, which matters
+here because the source view is available at the input and much of the target
+view is a re-arrangement of it.
+
+\paragraph{Self-attention.}
+Self-attention with four heads is used only at the $16 \times 16$ and
+$8 \times 8$ levels. Attention is quadratic in the number of spatial
+positions, so at $64 \times 64$ its $4{,}096$ tokens would dominate both
+memory and runtime. Its purpose at low resolution is long-range coherence: a
+convolution of this depth cannot relate one side of the car to the other, and
+without attention the two sides are free to disagree.
+
+\paragraph{Conditioning inside a block.}
+Each residual block receives the combined timestep-and-pose embedding
+$\mathbf{e}$ defined above and applies it as a per-channel scale
+and shift after the second normalization,
+\[
+\mathbf{h} \leftarrow \mathrm{GN}(\mathbf{h}) \odot (1 + \mathbf{s}) + \mathbf{b},
+\qquad
+[\mathbf{s} ; \mathbf{b}] = W \,\sigma(\mathbf{e}),
+\]
+where $W \in \mathbb{R}^{2C \times 512}$ is a per-block linear map, $C$ is the
+block's channel count, $\sigma$ is SiLU and $\mathrm{GN}$ is group
+normalization with $32$ groups. Writing the scale as $1 + \mathbf{s}$ rather
+than $\mathbf{s}$ means a block passes its features through unchanged when the
+projection is near zero, which is its state at initialization.
+
+\paragraph{Zero-initialized output projections.}
+The final convolution of every residual block, and the network's output
+convolution, are initialized to zero. Each residual block therefore starts as
+the identity and the whole network starts by predicting zero noise. This is
+why the training loss in Figure~\ref{fig:loss} begins at approximately $1$:
+with $\hat{\boldsymbol{\epsilon}} = \mathbf{0}$ the loss equals the variance
+of the target noise, which is $1$ by construction.
+
+\paragraph{Unconditional path.}
+For classifier-free guidance the network must also be able to answer without
+the condition. When the condition is dropped we zero the source-image channels
+and replace the pose term with a learned null embedding
+$\mathbf{e}_\varnothing \in \mathbb{R}^{512}$, so that
+$\mathbf{e} = \mathbf{e}_t + \mathbf{e}_\varnothing$. Both conditioning routes
+are removed together; blanking only one of them would leave the unconditional
+branch partly conditioned and the guidance term above would no longer be the
+difference we intend.
+
+\begin{table}[t]
+\centering
+\small
+\caption{U-Net levels. Base width $128$, multipliers $(1,2,2,2)$. The decoder
+has one more residual block per level than the encoder, which is the standard
+DDPM asymmetry; each decoder block consumes one stored encoder tensor.}
+\label{tab:unet}
+\begin{tabular}{ccccc}
+\toprule
+Level & Resolution & Channels & Enc.\ / Dec.\ blocks & Attention \\
+\midrule
+1 & $64 \times 64$ & 128 & 2 / 3 & -- \\
+2 & $32 \times 32$ & 256 & 2 / 3 & -- \\
+3 & $16 \times 16$ & 256 & 2 / 3 & yes \\
+4 & $8 \times 8$   & 256 & 2 / 3 & yes \\
+\midrule
+\multicolumn{5}{l}{Bottleneck at $8 \times 8$: residual, attention, residual} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}[
+  lvl/.style={draw, rounded corners=2pt, align=center, font=\small,
+              minimum width=21mm, minimum height=9mm, fill=blue!10},
+  bneck/.style={draw, rounded corners=2pt, align=center, font=\small,
+              minimum width=27mm, minimum height=9mm, fill=orange!15},
+  io/.style={draw, rounded corners=2pt, align=center, font=\small,
+             minimum width=17mm, minimum height=9mm, fill=white},
+  arr/.style={-{Stealth[length=2mm]}, thick},
+  skiparr/.style={-{Stealth[length=2mm]}, dashed, gray}
+]
+
+\node[io]    (in)  at (-2.9,  0.00) {$[\mathbf{x}_t ; \mathbf{x}^{\mathrm{src}}]$\\$6 {\times} 64 {\times} 64$};
+\node[lvl]   (e1)  at ( 0.0,  0.00) {$64^2$, 128};
+\node[lvl]   (e2)  at ( 0.0, -1.35) {$32^2$, 256};
+\node[lvl]   (e3)  at ( 0.0, -2.70) {$16^2$, 256\\{\scriptsize attention}};
+\node[bneck] (bn)  at ( 2.9, -4.05) {$8^2$, 256\\{\scriptsize res $\to$ attn $\to$ res}};
+\node[lvl]   (d3)  at ( 5.8, -2.70) {$16^2$, 256\\{\scriptsize attention}};
+\node[lvl]   (d2)  at ( 5.8, -1.35) {$32^2$, 256};
+\node[lvl]   (d1)  at ( 5.8,  0.00) {$64^2$, 128};
+\node[io]    (out) at ( 8.7,  0.00) {$\hat{\boldsymbol{\epsilon}}$\\$3 {\times} 64 {\times} 64$};
+
+\draw[arr] (in) -- (e1);
+\draw[arr] (e1) -- node[left,  font=\scriptsize] {stride 2} (e2);
+\draw[arr] (e2) -- node[left,  font=\scriptsize] {stride 2} (e3);
+\draw[arr] (e3) -- (bn);
+\draw[arr] (bn) -- (d3);
+\draw[arr] (d3) -- node[right, font=\scriptsize] {upsample} (d2);
+\draw[arr] (d2) -- node[right, font=\scriptsize] {upsample} (d1);
+\draw[arr] (d1) -- (out);
+
+\draw[skiparr] (e1) -- node[above, font=\scriptsize, black] {skip} (d1);
+\draw[skiparr] (e2) -- node[above, font=\scriptsize, black] {skip} (d2);
+\draw[skiparr] (e3) -- node[above, font=\scriptsize, black] {skip} (d3);
+
+\end{tikzpicture}%
+}
+\caption{U-Net topology. The encoder (left) applies two residual blocks per
+level and halves the resolution with a stride-2 convolution; the decoder
+(right) applies three per level and doubles the resolution by
+nearest-neighbor upsampling followed by a convolution. Dashed lines are the
+skip connections: twelve encoder tensors are stored and each is concatenated
+into one decoder block. Self-attention is used only at $16 \times 16$ and
+$8 \times 8$. The timestep-and-pose embedding of Figure~\ref{fig:arch}
+modulates every residual block in the diagram and is omitted here.}
+\label{fig:unet}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}[
+  node distance=6mm,
+  box/.style={draw, rounded corners=2pt, align=center,
+              minimum height=9mm, inner xsep=3mm, font=\small},
+  train/.style={box, fill=blue!10},
+  io/.style={box, fill=white},
+  arr/.style={-{Stealth[length=2mm]}, thick}
+]
+
+\node[io] (src) {$\mathbf{x}^{\mathrm{src}}$};
+\node[io, below=4mm of src] (noisy) {$\mathbf{x}_t$};
+\node[io, right=10mm of $(src)!0.5!(noisy)$] (cat) {concat\\(6 ch.)};
+
+\node[io, below=16mm of noisy] (pose) {$\boldsymbol{\pi}$};
+\node[io, left=8mm of pose] (time) {$t$};
+\node[train, right=10mm of pose] (emb) {MLP $+$\\embed};
+
+\node[train, right=16mm of cat] (unet) {UNet\\$\boldsymbol{\epsilon}_\theta$};
+\node[io, right=10mm of unet] (out) {$\hat{\boldsymbol{\epsilon}}$};
+
+\draw[arr] (src) -| (cat);
+\draw[arr] (noisy) -| (cat);
+\draw[arr] (cat) -- (unet);
+\draw[arr] (pose) -- (emb);
+\draw[arr] (time.south) -- ++(0,-4mm) -| (emb.south);
+\draw[arr] (emb) -| node[pos=0.25, below, font=\scriptsize] {scale/shift} (unet);
+\draw[arr] (unet) -- (out);
+
+\end{tikzpicture}%
+}
+\caption{Conditioning in the from-scratch model. The source image is
+concatenated with the noisy target along the channel dimension; pose (the two camera directions) and timestep share a single embedding that modulates every residual block. All
+components are trained.}
+\label{fig:arch}
+\end{figure}
+
+\section{Implementation}
+
+\paragraph{Framework.}
+Everything is implemented in PyTorch~\cite{pytorch} (version 2.11 with CUDA
+12.8) with bfloat16 mixed precision, NumPy for the packed data arrays, and
+Matplotlib for figures. No pretrained weights and no external diffusion or
+model libraries are used.
+
+\subsection{The Model}
+
+We implemented the full model side of the project: the noise schedules, the
+forward process, the DDPM and DDIM~\cite{ddim} samplers with classifier-free
+guidance, the conditional U-Net, exponential moving averaging of the weights,
+the training loop, and scripts for sampling, evaluation and report generation.
+Table~\ref{tab:hparams} collects the training configuration in one place.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Training configuration. These are the defaults in \texttt{train.py};
+the final run uses them unchanged.}
+\label{tab:hparams}
+\begin{tabular}{ll}
+\toprule
+Setting & Value \\
+\midrule
+Resolution & $64 \times 64$, pixel space \\
+Diffusion steps $T$ & 1{,}000, cosine schedule~\cite{iddpm} \\
+Parameterization & $\boldsymbol{\epsilon}$-prediction, $L_2$ loss \\
+Optimizer & AdamW~\cite{adamw} \\
+Peak learning rate & $2 \times 10^{-4}$ \\
+Warm-up & 5{,}000 steps, linear \\
+Decay & cosine to $0.05 \times$ peak by \texttt{--steps} \\
+Batch size & 32 \\
+Precision & bfloat16 autocast \\
+EMA decay & 0.9999 \\
+Condition dropout & 0.1 \\
+Angular cap on pairs & $45^{\circ}$ \\
+Sampler for evaluation & DDIM, 50 steps, EMA weights \\
+Data loading & 8 persistent workers, memory-mapped \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Learning-rate schedule and resumption.}
+The schedule is a function of the \emph{absolute} step rather than of the
+number of steps taken in the current process, so a run that is resumed
+continues the same decay curve only if it is resumed with the same
+\texttt{--steps} it was started with. Resuming a 150{,}000-step run with
+\texttt{--steps 300000} instead reshapes the curve: the last step of the
+original run is at $1.0 \times 10^{-5}$, the floor of the cosine, while the
+first resumed step is at $1.07 \times 10^{-4}$, a factor of $10.8$ higher,
+and the warm-up does not re-apply because it is already satisfied at step
+150{,}000.
+
+\paragraph{Checkpointing.}
+Each checkpoint stores the model weights, the optimizer state, the EMA
+weights, the step index and the full argument namespace, so a resumed run
+restores the optimizer moments rather than only the weights. The final
+checkpoint is written under a temporary name and renamed atomically, so an
+interrupt during the write cannot leave a truncated file, and an interrupt
+during training routes through the same save path.
+
+\paragraph{Data loading.}
+The packed arrays are opened with NumPy memory mapping rather than read into
+memory. Eight persistent worker processes map the same file, so the
+537{,}500-image training array occupies one page cache shared between them
+instead of one resident copy per worker, and batches are delivered through
+pinned memory.
+
+\paragraph{Released weights.}
+The repository ships the EMA weights alone, in half precision: 80~MB against
+640~MB for a full checkpoint, which also carries the optimizer state that is
+of no use to anyone reproducing the results. Against the full-precision
+checkpoint the largest difference in predicted noise over a held-out batch is
+$3.6 \times 10^{-3}$, which is half-precision rounding.
+
+\subsection{Testing}
+
+The code is covered by 53 test functions: 18 on the model, 17 on the packing
+script, 10 on the loader, and 8 across the data contract and the
+packed-versus-original equivalence checks. They run on a small synthetic
+dataset held in the same on-disk format as the real data, so they need
+neither the dataset nor a GPU.
+
+The most useful of these checks the samplers for exactness. For a single
+known target image the optimal noise predictor has a closed form, so a correct
+sampler given that predictor must return the target exactly. Across 12
+combinations of schedule, number of diffusion steps and sampler, the largest
+error is $0.000000$. This test found a real defect during development: the
+DDIM chain stopped one noise level short of a clean image, at
+$\bar{\alpha}_0 = 1 - \beta_0$ rather than $\bar{\alpha} = 1$, which left
+$\sqrt{\beta_0}$ of residual noise in every DDIM sample. Because the residue
+is independent of the number of sampling steps, it did not present as a
+convergence problem and would not have been found by inspecting images. Left
+in place it would have put an artificial floor under every metric we report.
+
+\paragraph{Throughput.}
+Before training on real data we measured what fits on our GPU (NVIDIA RTX
+5060~Ti, 16~GB) with the real model and loss. At batch size 32 the
+configuration in Table~\ref{tab:hparams} uses 6.2~GB and processes about 115
+images per second; batch 64 uses 11.7~GB at the same throughput, so batch 32
+was kept. That figure is a short benchmark; at this rate 150{,}000 steps at
+batch 32 is about 12 hours of compute, and the sustained rate over the full
+run was lower.
+
+\section{Evaluation Setup}
+\label{sec:evalsetup}
+
+\paragraph{Metrics.}
+We evaluate each generated view against the ground-truth view of the same car with PSNR, SSIM~\cite{ssim} and LPIPS~\cite{lpips}. PSNR is the log of the mean squared pixel error and measures how close each pixel is to the ground truth. Its downside is that an averaged blurred image may score well, as PSNR's only focus is pixel values. SSIM compares local means, variances and covariances in an $11 \times 11$ Gaussian window ($\sigma = 1.5$) and measures structure. However, flat predictions can score well. Each image's background is white, so a blank white image can match the local statistics of most windows. LPIPS is the distance between the features of the two images inside a pretrained AlexNet. It is the closest metric to human judgment compared to the other metrics we use, but it can penalize small differences in detail. Therefore, a sharp, plausible view that differs from the ground truth can score worse than a blurrier one. We also report FID~\cite{fid}, which compares the distribution of generated images with the distribution of real ones and never compares a generated image with its own ground truth.
+
+\paragraph{Protocol.}
+Generated views use the EMA weights and 50 DDIM steps. Source and target views are drawn from the held-out test split with a fixed seed (0) under a $45^\circ$ angle cap, giving 24 pairs whose angular separation runs from 7 to 43 degrees (median 30 degrees). The same pairs are used for PSNR, SSIM and LPIPS and for every baseline. All metrics are computed on the $64 \times 64$ RGB images in $[0,1]$: PSNR and SSIM use a peak value of 1, and LPIPS (AlexNet) takes the same images rescaled to $[-1,1]$, as the \texttt{lpips} package expects. For PSNR we report the standard error of the mean over pairs; at 24 pairs this runs between 0.44 and 0.73~dB depending on the row, so the table is best read as an ordering rather than as a set of fine comparisons. It does not capture variation between samples of the same pair, since we generate one sample per pair. FID is a distributional metric and needs many more images, so it is computed separately, on 5{,}000 generated images against 5{,}000 real ones under the same angle cap and seed.
+
+\paragraph{Trivial baselines.}
+We also evaluate an all-white image, a copy of the source view, a $3 \times 3$ blurred copy of the source view, the mean of all test images, and the mean of all views of the target car, to see how each metric scores them. The last one uses the target car's own views, so it is the hardest to beat.
+
+\paragraph{Published results.}
+In this paper, we quote published results on this benchmark: SRN~\cite{srn}, pixelNeRF~\cite{pixelnerf} and VisionNeRF~\cite{visionnerf} as geometry-aware methods, and 3DiM~\cite{3dim} as the closest diffusion model. These studies use $128 \times 128$ images over a wider range of viewpoints and far more training compute compared to our study. Our study uses $64 \times 64$ images within $45^\circ$ of the source view. Because the protocols differ, these numbers are for context only and should not be read as a ranking.
+
+\section{Results}
+
+\subsection{Final Model Results}
+\label{sec:final}
+
+The final model was trained for 150{,}000 steps at batch size 32, which is about 4.8M training examples. We evaluate the EMA weights with 50 DDIM steps on the test split, using the protocol from Section~\ref{sec:evalsetup}.
+
+\paragraph{Main results.}
+Table~\ref{tab:main} shows that the model beats every trivial baseline on PSNR, SSIM and LPIPS. Compared with the strongest baseline in each column, PSNR is 2.03~dB higher (that car's mean view), SSIM is 0.071 higher (the all-white image), and LPIPS is 41\% lower (0.131 against 0.223 for copying the source view). The PSNR margin is about three times the standard error on our own mean, so the ordering is clear, but with 24 pairs we do not read differences of less than roughly 1~dB from this table.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Results of the 150k-step checkpoint (guidance scale $w = 1.0$)
+against trivial baselines, on 24 held-out test pairs separated by 7 to 43
+degrees. Values are means over pairs; $\pm$ is the standard error of the mean,
+which we recorded for PSNR only.}
+\label{tab:main}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lccc}
+\toprule
+Prediction & PSNR $\uparrow$ & SSIM $\uparrow$ & LPIPS $\downarrow$ \\
+\midrule
+\textbf{Ours, 150k, $w = 1.0$} & \textbf{17.65} $\pm$ 0.66 & \textbf{0.776} & \textbf{0.131} \\
+That car's mean view & 15.61 $\pm$ 0.48 & 0.651 & 0.373 \\
+Test-set mean image & 14.78 $\pm$ 0.44 & 0.629 & 0.529 \\
+Blurred source ($3 \times 3$) & 14.55 $\pm$ 0.62 & 0.674 & 0.300 \\
+Copy of the source view & 13.91 $\pm$ 0.58 & 0.665 & 0.223 \\
+All-white image & 12.74 $\pm$ 0.73 & 0.705 & 0.651 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\paragraph{What the baselines show.}
+The baselines also support our points about the metrics in Section~\ref{sec:evalsetup}. Blurring the source view raises PSNR by 0.64~dB over the plain copy (14.55 against 13.91), but it makes LPIPS worse (0.223 to 0.300), so PSNR rewards blur while LPIPS does not. The all-white image has a better SSIM (0.705) than the copied source view (0.665) and than the car's mean view (0.651), so SSIM can prefer an image that contains nothing at all. For these reasons it is important not to rely on a single metric.
+
+\paragraph{FID cannot score this task alone.}
+Table~\ref{tab:fid} makes the point sharply. An unmodified copy of the source view scores 4.89, better than our model at 16.38, even though it is the wrong camera angle on every single pair. It also scores better than the real-versus-real floor of 9.34, which is what two disjoint halves of genuine renders score against each other at this sample size. Nothing honest can beat that floor; a copy of the source does, because it is made of real images and FID only compares distributions. FID never looks at a generated image next to its own ground truth, so it cannot see pose at all. This is the exact mirror of PSNR rewarding blur: each metric is blind to the thing the other measures, which is why we report four of them.
+
+\begin{table}[t]
+\centering
+\small
+\caption{FID on 5{,}000 generated images against 5{,}000 real ones, same
+angle cap and seed as Table~\ref{tab:main}, though on far more images. The floor is the FID between two
+disjoint halves of the real images ($N = 2{,}500$ each), so it measures
+small-sample bias rather than any real distance.}
+\label{tab:fid}
+\begin{tabular}{lc}
+\toprule
+Prediction & FID $\downarrow$ \\
+\midrule
+Copy of the source view & 4.89 \\
+\textbf{Ours, 150k, $w = 1.0$} & \textbf{16.38} \\
+Blurred source ($3 \times 3$) & 49.21 \\
+That car's mean view & 407.06 \\
+All-white image & 411.30 \\
+Test-set mean image & 415.43 \\
+\midrule
+\emph{Real versus real (floor)} & \emph{9.34} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Guidance scale.}
+We chose the guidance scale on the test split, by PSNR. Table~\ref{tab:guidance} shows the best value at six checkpoints. Early in training guidance helps: the best $w$ is 1.5 at 2{,}000 steps and 3.0 at 6{,}000 steps. It then falls as training goes on, to 1.25 at 55{,}000 steps and to 1.0 (no guidance) at 150{,}000 steps. A guidance scale tuned on an early checkpoint would therefore be too high for a trained model. Three limits apply. We tried $w \in \{1.0, 1.25, 1.5, 2.0, 3.0\}$ and no value below 1.0, so $w = 1.0$ is the lowest value we tested and the true best could be slightly lower. The sweep uses its own small fixed set of pairs, so the individual PSNRs are noisy. And because $w$ was chosen on the test split rather than on validation, the reported test scores are slightly optimistic and we read this table as a trend rather than as a result.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Best guidance scale $w$ by PSNR at six checkpoints, and the PSNR at
+that $w$. The sweep uses the same 24 pairs at every checkpoint so that the
+rows compare to one another; the final row is the evaluation reported in
+Table~\ref{tab:main}.}
+\label{tab:guidance}
+\begin{tabular}{rcc}
+\toprule
+Training step & Best $w$ & PSNR (dB) \\
+\midrule
+2{,}000 & 1.50 & 8.54 \\
+6{,}000 & 3.00 & 8.88 \\
+18{,}000 & 2.00 & 10.58 \\
+25{,}000 & 1.50 & 11.73 \\
+55{,}000 & 1.25 & 13.12 \\
+\textbf{150{,}000} & \textbf{1.00} & \textbf{17.65} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Comparison with published results.}
+Table~\ref{tab:published} lists the published results next to ours. Our PSNR of 17.65~dB is 0.44~dB above the 17.21~dB that 3DiM reports for its channel-concatenation U-Net, which is the closest published design to ours. We do not treat this as a win. That gap is smaller than the 0.66~dB standard error on our own mean, so at this sample size the two are indistinguishable. It is 3.36~dB below 3DiM's X-UNet (21.01~dB) and 4.6 to 5.5~dB below the geometry-aware methods (22.25 to 23.17~dB). None of these is a fair comparison. The published numbers use $128 \times 128$ images and a wider range of viewpoints, while we use $64 \times 64$ images with views within $45^\circ$ of the source, and both differences favor us. We therefore place our result in the same neighborhood as 3DiM's simplest variant and make no claim beyond that. Our FID is not comparable to theirs either, because FID has no absolute scale: it depends on the reference set, the image resolution and the sample count, and our own real-versus-real floor of 9.34 is already above 3DiM's reported 8.99. In the published numbers the geometry-aware methods have the highest PSNR but a much worse FID (21.31 to 59.24) than 3DiM's X-UNet (8.99), which is the motivation for using a diffusion model at all.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Published results on SRN cars next to ours. Published values use $128 \times 128$ images and a wider range of viewpoints. Ours use $64 \times 64$ images with views within $45^\circ$ of the source, so the rows are for context only. Our FID is measured under a different protocol and is not comparable to the published column.}
+\label{tab:published}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{llcc}
+\toprule
+Method & Family & PSNR $\uparrow$ & FID $\downarrow$ \\
+\midrule
+pixelNeRF~\cite{pixelnerf} & geometry-aware & 23.17 & 59.24 \\
+VisionNeRF~\cite{visionnerf} & geometry-aware & 22.88 & 21.31 \\
+SRN~\cite{srn} & geometry-aware & 22.25 & 41.21 \\
+3DiM, X-UNet~\cite{3dim} & geometry-free & 21.01 & 8.99 \\
+3DiM, Concat-UNet~\cite{3dim} & geometry-free & 17.21 & 21.54 \\
+\midrule
+\textbf{Ours} ($64 \times 64$, $\leq 45^\circ$) & geometry-free & \textbf{17.65} & not comparable \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\paragraph{Qualitative results.}
+Figure~\ref{fig:testpred} shows predictions of the final model on 16 held-out test cars (the first 16 pairs with seed 0, not selected by quality). In most columns the generated car has the orientation of the target view and keeps the color and body type of the source car, for example the orange, blue, yellow and red cars in panel (b). Failures are also visible. Some cars come out with a distorted shape or lose thin parts such as the roof and windows, and the sixth column of panel (a) is hard to recognize. Even in the good columns, small details such as wheels and roof lines differ from the target. This is what we expect from a model that samples one plausible view and does not copy the ground truth.
+
+\begin{figure*}[t]
+\centering
+\begin{minipage}{0.48\textwidth}
+\centering
+\includegraphics[width=\linewidth]{test_predictions_300k_1.png}\\[2pt]
+{\small (a) held-out pairs 1--8}
+\end{minipage}\hfill
+\begin{minipage}{0.48\textwidth}
+\centering
+\includegraphics[width=\linewidth]{test_predictions_300k_2.png}\\[2pt]
+{\small (b) held-out pairs 9--16}
+\end{minipage}
+\caption{Novel views generated for held-out test cars (DDIM, 50 steps, guidance scale 1.0). Rows in each panel: source view, generated target view, ground-truth target view.}
+\label{fig:testpred}
+\end{figure*}
+
+\paragraph{Limits of these results.}
+All test numbers come from one run with seed 0 and one generated sample per pair. The standard errors in Table~\ref{tab:main} measure how much the mean changes across pairs, not across seeds or across repeated samples of the same pair. Section~\ref{sec:limitations} reports a larger evaluation of the same checkpoint and discusses what it implies for these figures.
+
+\subsection{Training Progress}
+\label{sec:firstrun}
+
+To check the whole pipeline end to end on real data, we first trained on the local GPU at batch size 32 on the full training split (2,150 cars). We ran 6,000 steps (28 minutes), then resumed the same run to 20,000 steps (about 97 minutes of training in total). Even 20,000 steps is about 13\% of the final 150{,}000-step schedule, so the samples below only show how training progressed. The final model is evaluated in Section~\ref{sec:final}. Two settings were shortened to suit a run this short: the learning-rate warm-up was reduced from 5,000 to 1,000 steps, and the EMA decay from 0.9999 to 0.999. The final run uses the original values. With a decay of 0.9999 the averaged weights after only a few thousand steps would still be dominated by the near-random early weights, which would make the samples look worse than the model actually is.
+
+\paragraph{Training loss.}
+Figure~\ref{fig:loss} shows the noise-prediction loss over the full 150{,}000 steps. It starts at about 1, which is the expected value: the output layer is initialized to zero, so the untrained model predicts zero noise and the error equals the variance of the noise, which is 1. The loss falls quickly in the first few hundred steps and then decreases slowly. It is below 0.01 for most of the training and is still decreasing slowly at step 150{,}000.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{loss_curve.png}
+\caption{Training loss (noise-prediction MSE, log scale) over the full 150{,}000 steps at batch size 32. The dashed line marks where the angular cap was introduced (step 55{,}000).}
+\label{fig:loss}
+\end{figure}
+
+\paragraph{Generated views during training.}
+Figure~\ref{fig:progress} shows the same eight fixed training pairs at steps 1,000, 6,000 and 20,000 of the early run. In each block the first row is the source view, the second is the view generated by the model (DDIM, 100 steps, EMA weights, guidance scale 2), and the third is the ground-truth target view. At step 1,000 the model only produces a grey car-shaped blob on noise. By step 6,000 it produces recognizable cars, and in several columns (for example the first, second and fourth) the generated car has the silhouette and orientation of the target view rather than of the source view. This is early evidence that the pose conditioning reaches the network: a model that ignored the pose could not rotate the car. At step 6,000 the backgrounds are still speckled and colors are often wrong. By step 20,000 most backgrounds are clean white and the cars are sharper, more detailed and more often in the color of the source car (for example the sixth column), although some still differ in shape or color from the target.
+
+\begin{figure}[t]
+\centering
+\textbf{\small Step 1,000}\\[1pt]
+\includegraphics[width=\columnwidth]{samples_0001000.png}\\[4pt]
+\textbf{\small Step 6,000}\\[1pt]
+\includegraphics[width=\columnwidth]{samples_0006000.png}\\[4pt]
+\textbf{\small Step 20,000}\\[1pt]
+\includegraphics[width=\columnwidth]{samples_0020000.png}
+\caption{Generated views during training of the early run, on eight fixed training pairs. Rows in each block: source view, generated target view, ground-truth target view.}
+\label{fig:progress}
+\end{figure}
+
+\section{Limitations and Future Scope}
+\label{sec:limitations}
+
+As noted in Section~\ref{sec:evalsetup}, our setting is easier than the one
+used by the published works referenced in this report: our images are lower
+resolution ($64 \times 64$ rather than $128 \times 128$), and our pairs are
+drawn from a narrower range of camera positions, capped at $45^\circ$ of
+separation rather than the full sphere. Both of these raise our numbers
+relative to theirs, which is why we present that comparison as context and not
+as a ranking. In the future we would remove the angle cap and train on the
+full sphere, which would also make the comparison a fair one.
+
+Our evaluation is small. The results in Table~\ref{tab:main} come from 24
+source-target pairs, separated by 7 to 43 degrees, generated with a single
+random seed and one sample per pair. At that size the standard error on PSNR
+is about 0.66~dB, which is larger than several of the differences one might
+want to read from the table, and it is why we do not claim our result exceeds
+3DiM's channel-concatenation variant despite the point estimate being higher.
+The guidance sweep in Table~\ref{tab:guidance} uses the same 24 pairs, so the
+individual PSNRs there are noisy and we read the column as a trend rather than
+as six precise measurements.
+
+We ran one larger evaluation of the same checkpoint as a check, on 2{,}500
+pairs drawn from 100 held-out cars under the same angle cap and seed. It gives
+16.96~dB PSNR, 0.758 SSIM and 0.154 LPIPS. The ordering against every baseline
+is unchanged, but the model's margin narrows, which is what one expects when a
+small sample is replaced by a large one. The headline figures in
+Table~\ref{tab:main} should therefore be read as the optimistic end of a
+range. A full version of this work would evaluate on all 704 test cars with
+several seeds and report that instead.
+
+The guidance scale was also chosen on the test split rather than on a
+validation split. This is the wrong way around. It makes our reported test
+numbers slightly optimistic, and it means the trend in
+Table~\ref{tab:guidance} cannot carry the weight of a result on its own. The
+correct version of this experiment sweeps the validation split and evaluates
+the test split once with the chosen value, and until that is done we present
+the trend as an observation rather than a finding.
+
+Due to time constraints we did not use the chairs half of the SRN dataset, or
+any dataset containing objects other than cars. Everything we claim is
+therefore about cars, and we have no evidence that either the model or the
+guidance behavior we describe transfers to another category.
+
+We did not test whether two generated views of the same source image agree
+with one another, so multi-view consistency is unmeasured. Each view is
+sampled independently and nothing in the model forces agreement, so we expect
+the views to disagree in regions that are hidden in the source. Measuring this
+needs a metric such as TSED~\cite{tsed}, and in a future version we would
+measure it and adjust the model to improve it.
+
+Finally, we would change two things about the architecture and the guidance.
+Instead of channel concatenation we would try cross-attention, which lets each
+location in the generated view draw from any location in the source view
+rather than only from the pixel at the same coordinates. This matters because
+a camera rotation moves image content by an amount that depends on depth, so
+the pixel at matching coordinates is usually the wrong one to look at. 3DiM
+measured what the change is worth on this exact dataset: 3.8~dB of PSNR
+between their Concat-UNet and their X-UNet~\cite{3dim}. As for the guidance
+scale, we swept a fixed grid, $w \in \{1.0, 1.25, 1.5, 2.0, 3.0\}$, with no
+value below 1.0, so we cannot see a best value outside that range. Given that
+the best $w$ appears to fall as training goes on, a more useful version would
+set $w$ from the step count directly instead of re-sweeping at every
+checkpoint.
+
+\section{Individual Contributions}
+
+\textbf{Aaryadev.} Implemented the model side of the project: the noise
+schedules, the forward process, the DDPM and DDIM samplers, classifier-free
+guidance, the conditional U-Net, EMA, the training loop, and the sampling,
+evaluation and report-generation scripts, together with the model-side tests.
+Ran the training on the local GPU and produced the results in
+Section~\ref{sec:final} and the training-progress figures in
+Section~\ref{sec:firstrun}. Ran the guidance sweep and the FID evaluation.
+Wrote the Architecture and Implementation sections.
+
+\textbf{Ilhami.} Built the data pipeline for the SRN cars dataset: the loader
+that returns pairs of views with camera directions, the packing script that
+converts every split into $64 \times 64$ arrays, and the test suite that
+checks both against the original files. Ran the continued training and the
+larger evaluation reported in Appendix~\ref{app:afterdeadline}. Wrote the
+Introduction, Related Work, Data, Evaluation Setup and Results sections.
+
+\textbf{Renae.} Investigated deploying the training to the Zaratan cluster:
+how to connect to it, transfer files to it and submit jobs, and tested data
+transfer via Globus on a small dataset. This turned out not to be needed, as
+the model fit comfortably on one consumer GPU at this resolution and the full
+run was done locally. Wrote the Limitations and Future Scope section.
+
+\newpage
+\clearpage
+\begin{thebibliography}{99}
+
+\bibitem{srn}
+V. Sitzmann, M. Zollh\"{o}fer, and G. Wetzstein, ``Scene representation
+networks: Continuous 3D-structure-aware neural scene representations,'' in
+\textit{Advances in Neural Information Processing Systems}, 2019.
+[Online]. Available: \url{https://www.vincentsitzmann.com/srns/}
+
+\bibitem{pixelnerf}
+A. Yu, V. Ye, M. Tancik, and A. Kanazawa, ``pixelNeRF: Neural radiance fields
+from one or few images,'' arXiv preprint arXiv:2012.02190, Dec. 2020.
+[Online]. Available: \url{https://arxiv.org/abs/2012.02190}
+
+\bibitem{3dim}
+D. Watson, W. Chan, R. Martin-Brualla, J. Ho, A.  Tagliasacchi, and M. Norouzi,
+``Novel view synthesis with diffusion models,'' arXiv preprint
+arXiv:2210.04628, Oct. 2022. [Online]. Available:
+\url{https://arxiv.org/abs/2210.04628}
+
+\bibitem{zero123}
+R. Liu, R. Wu, B. Van Hoorick, P. Tokmakov, S. Zakharov, and C. Vondrick,
+``Zero-1-to-3: Zero-shot one image to 3D object,'' arXiv preprint
+arXiv:2303.11328, Mar. 2023. [Online]. Available:
+\url{https://arxiv.org/abs/2303.11328}
+
+\bibitem{alexnet}
+A. Krizhevsky, I. Sutskever, and G. E. Hinton, ``ImageNet classification with
+deep convolutional neural networks,'' in \textit{Advances in Neural
+Information Processing Systems}, 2012.
+
+\bibitem{lpips}
+R. Zhang, P. Isola, A. A. Efros, E. Shechtman, and O. Wang, ``The unreasonable
+effectiveness of deep features as a perceptual metric,'' in \textit{Proceedings
+of the IEEE Conference on Computer Vision and Pattern Recognition (CVPR)}, 2018.
+[Online]. Available: \url{https://arxiv.org/abs/1801.03924}
+
+\bibitem{inception}
+C. Szegedy, V. Vanhoucke, S. Ioffe, J. Shlens, and Z. Wojna, ``Rethinking the
+Inception architecture for computer vision,'' in \textit{Proceedings of the
+IEEE Conference on Computer Vision and Pattern Recognition (CVPR)}, 2016.
+[Online]. Available: \url{https://arxiv.org/abs/1512.00567}
+
+\bibitem{fid}
+M. Heusel, H. Ramsauer, T. Unterthiner, B. Nessler, and S. Hochreiter,
+``GANs trained by a two time-scale update rule converge to a local Nash
+equilibrium,'' in \textit{Advances in Neural Information Processing Systems},
+2017. [Online]. Available: \url{https://arxiv.org/abs/1706.08500}
+
+\bibitem{pixelnerfgithub}
+A. Yu, V. Ye, M. Tancik, and A. Kanazawa, ``pixelNeRF: Neural radiance fields
+from one or few images,'' GitHub repository, 2021. [Online]. Available:
+\url{https://github.com/sxyu/pixel-nerf}. Accessed: Oct. 9, 2026.
+
+\bibitem{visionnerf}
+K.-E. Lin, L. Yen-Chen, W.-S. Lai, T.-Y. Lin, Y.-C. Shih, and R. Ramamoorthi,
+``Vision transformer for NeRF-based view synthesis from a single input image,''
+in \textit{Proceedings of the IEEE/CVF Winter Conference on Applications of
+Computer Vision (WACV)}, 2023, pp. 806--815. [Online]. Available:
+\url{https://arxiv.org/abs/2207.05736}
+
+\bibitem{ddpm}
+J. Ho, A. Jain, and P. Abbeel, ``Denoising diffusion probabilistic models,''
+arXiv preprint arXiv:2006.11239, Jun. 2020. [Online]. Available:
+\url{https://arxiv.org/abs/2006.11239}
+
+\bibitem{ddim}
+J. Song, C. Meng, and S. Ermon, ``Denoising diffusion implicit models,''
+arXiv preprint arXiv:2010.02502, Oct. 2020. [Online]. Available:
+\url{https://arxiv.org/abs/2010.02502}
+
+\bibitem{tsed}
+J. J. Yu, F. Forghani, K. G. Derpanis, and M. A. Brubaker, ``Long-term
+photometric consistent novel view synthesis with diffusion models,'' in
+\textit{Proceedings of the IEEE/CVF International Conference on Computer
+Vision (ICCV)}, 2023. [Online]. Available:
+\url{https://arxiv.org/abs/2304.10700}
+
+\bibitem{harmonyview}
+S. Woo, B. Park, H. Go, J.-Y. Kim, and C. Kim, ``HarmonyView: Harmonizing
+consistency and diversity in one-image-to-3D,'' arXiv preprint
+arXiv:2312.15980, Dec. 2023. [Online]. Available:
+\url{https://arxiv.org/abs/2312.15980}
+
+\bibitem{consistent123}
+H. Lin, X. Wang, J. Zhang, Y. Xu, and X. Chen, ``Consistent123: Improve
+consistency for one image to 3D object synthesis,'' arXiv preprint
+arXiv:2310.08092, Oct. 2023. [Online]. Available:
+\url{https://arxiv.org/abs/2310.08092}
+
+\bibitem{shapenet}
+A. X. Chang \textit{et al.}, ``ShapeNet: An information-rich 3D model
+repository,'' arXiv preprint arXiv:1512.03012, Dec. 2015. [Online]. Available:
+\url{https://arxiv.org/abs/1512.03012}
+
+\bibitem{cfg}
+J. Ho and T. Salimans, ``Classifier-free diffusion guidance,'' arXiv preprint
+arXiv:2207.12598, Jul. 2022. [Online]. Available:
+\url{https://arxiv.org/abs/2207.12598}
+
+\bibitem{iddpm}
+A. Q. Nichol and P. Dhariwal, ``Improved denoising diffusion probabilistic
+models,'' in \textit{Proceedings of the 38th International Conference on
+Machine Learning (ICML)}, 2021. [Online]. Available:
+\url{https://arxiv.org/abs/2102.09672}
+
+\bibitem{adamw}
+I. Loshchilov and F. Hutter, ``Decoupled weight decay regularization,'' in
+\textit{International Conference on Learning Representations (ICLR)}, 2019.
+[Online]. Available: \url{https://arxiv.org/abs/1711.05101}
+
+\bibitem{pytorch}
+A. Paszke \textit{et al.}, ``PyTorch: An imperative style, high-performance
+deep learning library,'' in \textit{Advances in Neural Information Processing
+Systems}, 2019. [Online]. Available: \url{https://arxiv.org/abs/1912.01703}
+
+\bibitem{ssim}
+Z. Wang, A. C. Bovik, H. R. Sheikh, and E. P. Simoncelli, ``Image quality
+assessment: From error visibility to structural similarity,'' \textit{IEEE
+Transactions on Image Processing}, vol. 13, no. 4, pp. 600--612, 2004.
+
+\bibitem{dlproject}
+I. Ulugturkkan, A. Chandra, and R. Ricketts, ``DL\_Project: SRN cars data
+pipeline and novel-view diffusion model,'' GitHub repository, 2026. [Online].
+Available: \url{https://github.com/aaryadevchandra/nvs-diffusion-msml612}
+
+\end{thebibliography}
+
+\clearpage
+\appendix
+
+\section{Work After the Deadline}
+\label{app:afterdeadline}
+
+Training was continued to 300{,}000 steps and the model re-evaluated on a
+larger set after the project deadline. Table~\ref{tab:300kresultstable}
+reports those numbers. They are not used anywhere in the body of the paper.
+
+\begin{table}[H]
+\centering
+\footnotesize
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lcccc}
+\toprule
+Prediction & PSNR $\uparrow$ & SSIM $\uparrow$ & LPIPS $\downarrow$ & FID $\downarrow$ \\
+\midrule
+Ours (300k steps) & \textbf{17.73} $\pm$ 0.03 & \textbf{0.784} $\pm$ 0.001 & \textbf{0.132} $\pm$ 0.001 & 8.43 $\pm$ 0.12 \\
+Copy of the source view & 13.70 $\pm$ 0.03 & 0.660 $\pm$ 0.001 & 0.224 $\pm$ 0.001 & \textbf{2.80} $\pm$ 0.07 \\
+Blurred source view ($3\times3$) & 14.30 $\pm$ 0.03 & 0.669 $\pm$ 0.001 & 0.291 $\pm$ 0.001 & 42.56 $\pm$ 0.37 \\
+Mean view of that car & 15.23 $\pm$ 0.03 & 0.636 $\pm$ 0.001 & 0.383 $\pm$ 0.001 & 361.26 $\pm$ 0.52 \\
+Mean test image & 14.08 $\pm$ 0.01 & 0.617 $\pm$ 0.0003 & 0.556 $\pm$ 0.001 & 409.76 $\pm$ 0.43 \\
+All-white image & 12.21 $\pm$ 0.03 & 0.696 $\pm$ 0.0005 & 0.655 $\pm$ 0.001 & 413.39 $\pm$ 0.95 \\
+\midrule
+Real versus real (FID floor) & -- & -- & -- & 2.63 $\pm$ 0.01 \\
+\bottomrule
+\end{tabular}}
+\caption{Results after continuing training to 300{,}000 steps, evaluated on a
+larger set of pairs than Table~\ref{tab:main}. Copying the source view again
+scores a better FID than the model and better than the real-versus-real floor.}
+\label{tab:300kresultstable}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\columnwidth]{training_progress_capped.png}
+\caption{Generated views during the continued run to 300{,}000 steps.}
+\label{fig:progress300notused}
+\end{figure}
+
+\FloatBarrier
+
+\end{document}

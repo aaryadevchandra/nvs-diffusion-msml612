@@ -1,0 +1,13 @@
+* text=auto eol=lf
+
+*.py    text diff=python
+*.md    text
+*.tex   text diff=tex
+*.csv   text
+*.json  text
+*.txt   text
+
+*.pt    binary
+*.png   binary
+*.npy   binary
+*.npz   binary

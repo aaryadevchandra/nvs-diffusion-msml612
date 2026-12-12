@@ -1,0 +1,49 @@
+# data (not distributed: ~6.9 GB)
+packed/
+srn_cars/
+*.npy
+*.npz
+
+# training artifacts
+runs/
+checkpoints/
+*.ckpt
+*.pt
+!weights/*.pt
+events.out.tfevents.*
+
+# generated output
+predictions/
+samples*/
+metrics*/
+*.log
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.torchcache/
+
+# latex
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.out
+*.synctex.gz
+*.toc
+report/*.pdf
+
+# os / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# local launcher, not part of the repository
+publish_clean_repo.bat
+commit_message.txt
+publish_out.txt

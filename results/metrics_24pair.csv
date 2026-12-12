@@ -1,0 +1,9 @@
+prediction,psnr,psnr_std,ssim,lpips,n
+copy source view,13.911,2.851,0.6645,0.2226,24
+that car's mean view,15.614,2.351,0.6512,0.3731,24
+test-set mean image,14.779,2.154,0.6292,0.529,24
+blurred source (3x3),14.555,3.038,0.674,0.2999,24
+all-white image,12.739,3.598,0.7053,0.6507,24
+"MODEL (step 150k, w=1.0)",17.648,3.228,0.776,0.1306,24
+"MODEL (step 150k, w=1.25)",16.147,2.794,0.7217,0.164,24
+"MODEL (step 150k, w=1.5)",14.255,3.151,0.6576,0.2092,24
